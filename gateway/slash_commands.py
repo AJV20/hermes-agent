@@ -118,21 +118,54 @@ def _restart_notify_payload(event: MessageEvent) -> dict:
     return data
 
 
+def _update_checkout_from_command(hermes_cmd: list[str]) -> Path | None:
+    """Return the Git checkout that owns a venv-backed Hermes command."""
+    import shutil
+
+    candidates = [hermes_cmd[0]] if hermes_cmd else []
+    if sys.executable not in candidates:
+        candidates.append(sys.executable)
+    for raw in candidates:
+        executable = Path(raw).expanduser()
+        if not executable.is_absolute():
+            resolved = shutil.which(raw)
+            if not resolved:
+                continue
+            executable = Path(resolved)
+        if executable.parent.name.lower() not in {"bin", "scripts"}:
+            continue
+        environment = executable.parent.parent
+        if environment.name not in {"venv", ".venv"}:
+            continue
+        checkout = environment.parent
+        if (checkout / ".git").exists():
+            return checkout
+    return None
+
+
 def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
-    """Spawn ``hermes update --gateway`` detached so it survives the gateway restart it may trigger.
-    setsid is portable (works where ``systemd-run --user`` lacks a D-Bus session); ``--gateway``
-    enables file-based IPC so interactive prompts are forwarded; PYTHONUNBUFFERED lets the gateway
-    stream output live.  Windows has no setsid: an inline helper runs the updater as a module under
-    this interpreter (not venv\\Scripts\\hermes.exe — that shim holds its own file open, and the
-    update must replace it), redirects both outputs to one file and writes the exit code."""
+    """Spawn ``hermes update --gateway`` from the checkout that owns its executable.
+
+    A gateway may run from an immutable detached release while its executable belongs to the
+    canonical checkout. Override the inherited source root so Git never tries to attach ``main``
+    inside the release worktree. Windows uses an inline helper for the same detached handoff.
+    """
     import shutil
     import subprocess
+
+    checkout = _update_checkout_from_command(list(hermes_cmd))
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    cwd = None
+    if checkout is not None:
+        cwd = str(checkout)
+        env["HERMES_SOURCE_ROOT"] = cwd
     if sys.platform == "win32":
         from hermes_cli._subprocess_compat import windows_detach_popen_kwargs
         subprocess.Popen(
             [sys.executable, "-c", _WINDOWS_UPDATE_HELPER, str(output_path), str(exit_code_path),
              sys.executable, "-m", "hermes_cli.main", "update", "--gateway"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **windows_detach_popen_kwargs())
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=cwd, env=env,
+            **windows_detach_popen_kwargs())
         return
     hermes_cmd_str = " ".join(shlex.quote(part) for part in hermes_cmd)
     update_cmd = (
@@ -145,7 +178,9 @@ def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
     # calls os.setsid() in the child.
     setsid_bin = shutil.which("setsid")
     argv = [setsid_bin, "bash", "-c", update_cmd] if setsid_bin else ["bash", "-c", update_cmd]
-    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    subprocess.Popen(
+        argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd=cwd, env=env, start_new_session=True)
 
 
 def _home_thread_from_source(source) -> Optional[str]:
