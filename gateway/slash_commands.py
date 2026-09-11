@@ -118,53 +118,25 @@ def _restart_notify_payload(event: MessageEvent) -> dict:
     return data
 
 
-def _update_checkout_from_command(hermes_cmd: list[str]) -> Path | None:
-    """Return the Git checkout that owns a venv-backed Hermes command."""
-    import shutil
-
-    candidates = [hermes_cmd[0]] if hermes_cmd else []
-    if sys.executable not in candidates:
-        candidates.append(sys.executable)
-    for raw in candidates:
-        executable = Path(raw).expanduser()
-        if not executable.is_absolute():
-            resolved = shutil.which(raw)
-            if not resolved:
-                continue
-            executable = Path(resolved)
-        if executable.parent.name.lower() not in {"bin", "scripts"}:
-            continue
-        environment = executable.parent.parent
-        if environment.name not in {"venv", ".venv"}:
-            continue
-        checkout = environment.parent
-        if (checkout / ".git").exists():
-            return checkout
-    return None
-
-
 def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
-    """Spawn ``hermes update --gateway`` from the checkout that owns its executable.
+    """Spawn ``hermes update --gateway`` without pinned-release import overrides.
 
-    A gateway may run from an immutable detached release while its executable belongs to the
-    canonical checkout. Override the inherited source root so Git never tries to attach ``main``
-    inside the release worktree. Windows uses an inline helper for the same detached handoff.
+    A gateway may run from an immutable detached release while its ``hermes`` executable belongs
+    to the canonical checkout. Remove inherited source overrides so the executable imports and
+    updates its own checkout instead of trying to attach ``main`` inside the release worktree.
     """
     import shutil
     import subprocess
 
-    checkout = _update_checkout_from_command(list(hermes_cmd))
     env = dict(os.environ, PYTHONUNBUFFERED="1")
-    cwd = None
-    if checkout is not None:
-        cwd = str(checkout)
-        env["HERMES_SOURCE_ROOT"] = cwd
+    for source_override in ("PYTHONPATH", "PYTHONHOME", "HERMES_SOURCE_ROOT"):
+        env.pop(source_override, None)
     if sys.platform == "win32":
         from hermes_cli._subprocess_compat import windows_detach_popen_kwargs
         subprocess.Popen(
             [sys.executable, "-c", _WINDOWS_UPDATE_HELPER, str(output_path), str(exit_code_path),
              sys.executable, "-m", "hermes_cli.main", "update", "--gateway"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=cwd, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
             **windows_detach_popen_kwargs())
         return
     hermes_cmd_str = " ".join(shlex.quote(part) for part in hermes_cmd)
@@ -180,7 +152,7 @@ def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
     argv = [setsid_bin, "bash", "-c", update_cmd] if setsid_bin else ["bash", "-c", update_cmd]
     subprocess.Popen(
         argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        cwd=cwd, env=env, start_new_session=True)
+        env=env, start_new_session=True)
 
 
 def _home_thread_from_source(source) -> Optional[str]:

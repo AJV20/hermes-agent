@@ -160,29 +160,26 @@ class TestUpdateCommandGatewayFlag:
         assert "status=$?" not in cmd_string
         assert "stream progress" in result
 
-    def test_detached_update_uses_canonical_checkout_from_venv_command(self, tmp_path):
-        """A pinned release gateway updates the checkout that owns its Hermes executable."""
+    def test_detached_update_drops_release_source_overrides(self, tmp_path):
+        """A pinned release must not leak import-path overrides into its updater."""
         from gateway.slash_commands import _spawn_detached_update
 
-        checkout = tmp_path / "canonical"
-        hermes_cmd = checkout / "venv" / "bin" / "hermes"
-        hermes_cmd.parent.mkdir(parents=True)
-        hermes_cmd.touch()
-        (checkout / ".git").mkdir()
-        pinned_release = tmp_path / "release"
-        pinned_release.mkdir()
         output = tmp_path / "update.out"
         exit_code = tmp_path / "update.rc"
-
         mock_popen = MagicMock()
-        with patch.dict(os.environ, {"HERMES_SOURCE_ROOT": str(pinned_release)}), \
+        with patch.dict(os.environ, {
+                 "PYTHONPATH": "/tmp/detached-release",
+                 "PYTHONHOME": "/tmp/custom-python",
+                 "HERMES_SOURCE_ROOT": "/tmp/detached-release",
+             }), \
              patch("shutil.which", return_value=None), \
              patch("subprocess.Popen", mock_popen):
-            _spawn_detached_update([str(hermes_cmd)], output, exit_code)
+            _spawn_detached_update(["/usr/bin/hermes"], output, exit_code)
 
-        kwargs = mock_popen.call_args.kwargs
-        assert kwargs["cwd"] == str(checkout)
-        assert kwargs["env"]["HERMES_SOURCE_ROOT"] == str(checkout)
+        update_env = mock_popen.call_args.kwargs["env"]
+        assert "PYTHONPATH" not in update_env
+        assert "PYTHONHOME" not in update_env
+        assert "HERMES_SOURCE_ROOT" not in update_env
 
 
 # ---------------------------------------------------------------------------
