@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 
 from gateway.config import Platform
 from gateway.kanban_watchers_common import (
@@ -353,6 +354,84 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
         f"deliveries (texts: {[d['text'] for d in adapter.sent]})"
     )
     assert "stopped unexpectedly" in adapter.sent[1]["text"].lower()
+
+
+def test_only_retry_diagnostics_superseded_by_known_outcomes_stay_quiet(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "retry-quiet.db"))
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        recovered = kb.create_task(conn, title="recovered", assignee="worker")
+        exhausted = kb.create_task(conn, title="exhausted", assignee="worker")
+        blocked = kb.create_task(conn, title="approval", assignee="worker")
+        guarded = kb.create_task(conn, title="guarded", assignee="worker")
+        legacy = kb.create_task(conn, title="legacy", assignee="worker")
+        for tid in (recovered, exhausted, blocked, guarded, legacy):
+            kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1",
+                               delivery_mode="notify+wake")
+        kb._append_event(conn, recovered, kind="crashed", payload={"retry_status": "ready"})
+        kb._append_event(conn, exhausted, kind="timed_out", payload={"retry_status": "review"})
+        kb._append_event(conn, guarded, kind="crashed", payload={"retry_status": "ready"})
+        kb._append_event(conn, guarded, kind="respawn_guarded", payload={"reason": "active_pr"})
+        kb._append_event(conn, legacy, kind="crashed")
+        conn.execute("UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'crashed'", ('["legacy"]', legacy))
+        kb._append_event(conn, legacy, kind="gave_up", payload={"failures": 2})
+        kb.complete_task(conn, recovered, summary="Verified result")
+        kb._append_event(conn, exhausted, kind="gave_up", payload={"failures": 2})
+        kb.block_task(conn, blocked, reason="Approval needed for protected action", kind="needs_input")
+    finally:
+        conn.close()
+    adapter = RecordingAdapter()
+    for _ in range(2):
+        asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    messages = [notice["text"] for notice in adapter.sent]
+    assert len(messages) == 6
+    assert len(adapter.handled) == 5  # one wake per task, with both legacy events in its batch
+    assert sum("Verified result" in text for text in messages) == 1
+    assert sum(exhausted in text for text in messages) == 1
+    assert sum("Approval needed for protected action" in text for text in messages) == 1
+    assert sum(guarded in text and "stopped unexpectedly" in text for text in messages) == 1
+    assert sum(legacy in text for text in messages) == 2
+    assert all(_unseen_terminal_events(tid) == [] for tid in (recovered, exhausted, blocked, guarded, legacy))
+
+
+@pytest.mark.parametrize(
+    ("kind", "raw_payload", "ping_count"),
+    [
+        ("timed_out", '["legacy"]', 3),
+        ("gave_up", '["legacy"]', 2),
+        ("timed_out", '{"limit_seconds": [10]}', 3),
+        ("gave_up", '{"failures": "unknown"}', 2),
+    ],
+)
+def test_malformed_event_payload_cannot_drop_later_notices(tmp_path, monkeypatch, kind, raw_payload, ping_count):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "retry-legacy.db"))
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="legacy retries", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        kb._append_event(conn, tid, kind="crashed", payload={"retry_status": "ready"})
+        kb._append_event(conn, tid, kind=kind)
+        conn.execute("UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = ?", (raw_payload, tid, kind))
+        if kind == "timed_out":
+            kb.complete_task(conn, tid, summary="Verified recovery")
+        other = kb.create_task(conn, title="independent", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=other, platform="telegram", chat_id="chat-1")
+        kb.complete_task(conn, other, summary="Independent completion")
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    for _ in range(2):
+        asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    messages = [notice["text"] for notice in adapter.sent]
+    assert len(messages) == ping_count
+    assert sum("Independent completion" in msg for msg in messages) == 1
+    assert sum(tid in msg for msg in messages) == ping_count - 1
+    if kind == "timed_out":
+        assert sum("Verified recovery" in msg for msg in messages) == 1
+    assert _unseen_terminal_events(tid) == []
 
 
 def test_notifier_subscription_survives_done_reopen_until_archive(

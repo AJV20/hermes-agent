@@ -80,6 +80,32 @@ beforeEach(() => {
 })
 
 describe('authoritative baseline', () => {
+  it('coalesces retry events only when the same card has a later outcome', async () => {
+    const m = await loadModule()
+    const native = { notify: vi.fn() }
+    m.bindCompletionNotify(makeRest(() => 100) as never, undefined, native)
+
+    const handoffs = [
+      ev(101, 'crashed', { retry_status: 'ready' }, 'task-1'),
+      ev(102, 'timed_out', { retry_status: 'review' }, 'task-2'),
+      ev(103, 'crashed', { retry_status: 'ready' }, 'guarded'),
+      ev(104, 'respawn_guarded', { reason: 'active_pr' }, 'guarded'),
+      ev(105, 'completed', { summary: 'Verified result' }, 'task-1'),
+      ev(106, 'gave_up', { failures: 2 }, 'task-2'),
+      ev(107, 'blocked', { kind: 'needs_input', reason: 'Approval needed' }, 'task-3')
+    ]
+    expect(await m.onKanbanEventsFrame('smoke', handoffs)).toBe(true)
+    expect(await m.onKanbanEventsFrame('smoke', handoffs)).toBe(false)
+    expect(hostMock.notify).toHaveBeenCalledTimes(4)
+    expect(native.notify).toHaveBeenCalledTimes(4)
+    expect(hostMock.notify.mock.calls.map(([notice]: [NotifyInput]) => notice.kind)).toEqual([
+      'error',
+      'success',
+      'error',
+      'warning'
+    ])
+  })
+
   it('baselines from GET /board latest_event_id and suppresses replay history', async () => {
     const rest = makeRest(() => 100)
     const m = await loadModule()

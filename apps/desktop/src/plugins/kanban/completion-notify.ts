@@ -53,6 +53,7 @@ const TERMINAL_NOTIFY = new Map<string, { titleKey: string; toast: ToastKind }>(
   ['gave_up', { titleKey: 'notify.gaveUpTitle', toast: 'error' }],
   ['timed_out', { titleKey: 'notify.timedOutTitle', toast: 'warning' }]
 ])
+const RETRY_OUTCOMES = new Set(['completed', 'gave_up', 'blocked', 'block_loop_detected'])
 
 const seenEventIdByBoard = new Map<string, number>()
 const baselinePending = new Set<string>()
@@ -198,6 +199,12 @@ export async function onKanbanEventsFrame(slug: string, events?: CompletionEvent
 
   let fired = false
   let cursor = seen
+  const latestOutcome = new Map<string, number>()
+  for (const ev of events) {
+    if (typeof ev.id === 'number' && ev.id > seen && ev.task_id && RETRY_OUTCOMES.has(ev.kind ?? '')) {
+      latestOutcome.set(ev.task_id, Math.max(ev.id, latestOutcome.get(ev.task_id) ?? 0))
+    }
+  }
 
   for (const ev of events) {
     if (typeof ev.id !== 'number' || ev.id <= cursor) {
@@ -206,6 +213,17 @@ export async function onKanbanEventsFrame(slug: string, events?: CompletionEvent
 
     cursor = ev.id
     seenEventIdByBoard.set(slug, cursor)
+    // Keep unknown retries visible: a requeue may never start. Coalesce only when a later
+    // outcome for the same card is already in this frame.
+    const retry = ev.payload?.retry_status
+    if (
+      ev.task_id &&
+      ev.id < (latestOutcome.get(ev.task_id) ?? 0) &&
+      (ev.kind === 'crashed' || ev.kind === 'timed_out') &&
+      (retry === 'ready' || retry === 'review')
+    ) {
+      continue
+    }
     const spec = TERMINAL_NOTIFY.get(ev.kind ?? '')
 
     if (spec) {

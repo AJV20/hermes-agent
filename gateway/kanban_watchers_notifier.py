@@ -48,6 +48,13 @@ TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "st
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
+_RETRY_OUTCOMES = {"completed", "gave_up", "blocked", "block_loop_detected", "review_requested", "changes_requested"}
+
+
+def _retry_superseded(ev: Any, outcome_id: int) -> bool:
+    """A requeue lane alone does not guarantee progress; only quiet a known outcome's precursor."""
+    return (ev.id < outcome_id and ev.kind in {"crashed", "timed_out"}
+            and _payload(ev, "retry_status") in ("ready", "review"))
 
 
 def diagnostic_event(ev) -> bool:
@@ -55,8 +62,8 @@ def diagnostic_event(ev) -> bool:
     if ev.kind in {"crashed", "timed_out", "gave_up"}:
         return True
     if ev.kind in {"blocked", "block_loop_detected"}:
-        return (ev.payload or {}).get("kind") != "needs_input"
-    return ev.kind == "status" and (ev.payload or {}).get("status") in {"blocked", "triage"}
+        return _payload(ev, "kind") != "needs_input"
+    return ev.kind == "status" and _payload(ev, "status") in ("blocked", "triage")
 # Consecutive send failures (adapter raised OR reported SendResult(success=False))
 # before a sub is dropped as a dead chat. 12 ≈ 60s at the 5s cadence: a transient
 # API outage must not permanently unsubscribe a live review-gate channel.
@@ -389,8 +396,17 @@ def _notifier_collect(runner: Any, kb: Any, *, notifier_profile: Optional[str], 
 
 
 def _payload(ev: Any, key: str) -> Any:
-    """Shared "payload present and truthy" read."""
-    return ev.payload.get(key) if ev.payload and ev.payload.get(key) else None
+    """Legacy events with a non-object payload still render their generic notice."""
+    payload = getattr(ev, "payload", None)
+    return payload.get(key) if isinstance(payload, dict) else None
+
+
+def _positive_payload_int(ev: Any, key: str) -> int:
+    try:
+        number = int(_payload(ev, key))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return number if 0 < number <= 2**31 - 1 else 0
 
 
 def _clip(ev: Any, key: str, msg_key: str, limit: int) -> str:
@@ -434,10 +450,9 @@ def _fmt_review_requested(ev, n) -> tuple:
 
 
 def _fmt_changes_requested(ev, n) -> tuple:
-    payload = ev.payload or {}
-    reason = _safe_review_reason(payload.get("reason"))
-    reviewer = _safe_review_reason(payload.get("reviewer"), 48)
-    implementer = _safe_review_reason(payload.get("implementer"), 48)
+    reason = _safe_review_reason(_payload(ev, "reason"))
+    reviewer = _safe_review_reason(_payload(ev, "reviewer"), 48)
+    implementer = _safe_review_reason(_payload(ev, "implementer"), 48)
     reason_text = reason or t("gateway.kanban.ping.changes_default_reason")
     provenance = t("gateway.kanban.ping.reviewer_suffix", reviewer=reviewer) if reviewer else ""
     if implementer:
@@ -471,15 +486,15 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
 def _fmt_gave_up(ev, n) -> tuple:
     # The dispatcher auto-blocked the task after ``failures`` consecutive non-success attempts
     # (spawn failure, crash, or timeout alike): it is now Blocked and waiting for a human.
-    failures = _payload(ev, "failures")
-    count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
+    failures = _positive_payload_int(ev, "failures")
+    count = (t("gateway.kanban.ping.failed_n_times", count=failures) if failures
              else t("gateway.kanban.ping.kept_failing"))
     last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
     return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
 
 
 def _fmt_timed_out(ev, n) -> tuple:
-    limit = int(_payload(ev, "limit_seconds") or 0)
+    limit = _positive_payload_int(ev, "limit_seconds")
     minutes = max(1, round(limit / 60)) if limit else 0
     span = t("gateway.kanban.ping.limit_minutes", minutes=minutes) if minutes else t("gateway.kanban.ping.limit_generic")
     return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
@@ -766,6 +781,11 @@ class _KanbanNotification:
         return True
 
     async def deliver(self) -> None:
+        # One claimed batch is for one card. Keep the cursor and board history unchanged;
+        # only coalesce retries whose later handoff is already present in this delivery.
+        events = self.d["events"]
+        outcome_id = max((ev.id for ev in events if ev.kind in _RETRY_OUTCOMES), default=0)
+        self.d["events"] = [ev for ev in events if not _retry_superseded(ev, outcome_id)]
         try:
             self.plat = self.platform_cls(self.platform_str)
         except ValueError:
